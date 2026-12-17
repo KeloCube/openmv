@@ -4291,6 +4291,250 @@ static mp_obj_t py_image_stereo_disparity(size_t n_args, const mp_obj_t *pos_arg
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_image_stereo_disparity_obj, 1, py_image_stereo_disparity);
 #endif // IMLIB_ENABLE_STEREO_DISPARITY
 
+static mp_obj_t py_image_custom_width(mp_obj_t self)
+{
+    image_t *img = (image_t *) py_image_cobj(self);
+
+    return mp_obj_new_int(img->w);
+}
+
+static MP_DEFINE_CONST_FUN_OBJ_1(
+    py_image_custom_width_obj,
+    py_image_custom_width
+);
+
+
+static mp_obj_t py_image_custom_lines_filter(size_t n_args,
+                                             const mp_obj_t *args)
+{
+    image_t *input = py_helper_arg_to_image(args[0], ARG_IMAGE_MUTABLE);
+    image_t *output = py_helper_arg_to_image(args[1], ARG_IMAGE_MUTABLE);
+
+    int width_in = mp_obj_get_int(args[2]);
+    int width_out = mp_obj_get_int(args[3]);
+
+    if ((input->pixfmt != PIXFORMAT_GRAYSCALE) ||
+        (output->pixfmt != PIXFORMAT_GRAYSCALE) ||
+        (input->w != output->w) ||
+        (input->h != output->h)) {
+        mp_raise_ValueError(MP_ERROR_TEXT(
+            "Images must be matching grayscale images"
+        ));
+    }
+
+    if ((width_in <= 0) || (width_out < width_in)) {
+        mp_raise_ValueError(MP_ERROR_TEXT("Invalid filter widths"));
+    }
+
+    const uint8_t *src = input->data;
+    uint8_t *dst = output->data;
+
+    for (int y = 0; y < input->h; y++) {
+        const uint8_t *in = src + (y * input->w);
+        uint8_t *out = dst + (y * input->w);
+
+        for (int x = width_out; x < input->w - width_out; x++) {
+            int p0 = in[x - width_out];
+            int p1 = in[x - width_in];
+            int p2 = in[x];
+            int p3 = in[x + width_in];
+            int p4 = in[x + width_out];
+
+            int value = 2 * p1 + p2 + 2 * p3
+                      - 3 * p0 - 3 * p4
+                      - 2 * abs(p0 - p4)
+                      - 2 * abs(p1 - p3);
+
+            out[x] = __USAT(value, 8);
+        }
+    }
+
+    return args[1];
+}
+
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(
+    py_image_custom_lines_filter_obj, 4, 4, py_image_custom_lines_filter
+);
+
+
+static mp_obj_t py_image_custom_stretch(size_t n_args,
+                                        const mp_obj_t *args)
+{
+    image_t *src = py_helper_arg_to_image(args[0], ARG_IMAGE_MUTABLE);
+    image_t *dst = py_helper_arg_to_image(args[1], ARG_IMAGE_MUTABLE);
+
+    int y0 = mp_obj_get_int(args[2]);
+    int y1 = mp_obj_get_int(args[3]);
+    int w0 = mp_obj_get_int(args[4]);
+    int w1 = mp_obj_get_int(args[5]);
+
+    PY_ASSERT_TRUE_MSG(src->pixfmt == PIXFORMAT_GRAYSCALE, "Source must be grayscale!");
+    PY_ASSERT_TRUE_MSG(dst->pixfmt == PIXFORMAT_GRAYSCALE, "Destination must be grayscale!");
+    PY_ASSERT_TRUE_MSG(src->data != dst->data, "Source and destination must differ!");
+    PY_ASSERT_TRUE_MSG(y0 >= 0 && y1 > y0 && y1 < src->h, "Invalid y coordinates!");
+    PY_ASSERT_TRUE_MSG(w0 > 0 && w1 > 0, "Invalid widths!");
+
+    int sw = src->w;
+    int dw = dst->w, dh = dst->h;
+
+    float cy = (float) (y1 - y0) / (dh - 1);
+    float cw = (float) (w1 - w0) / (dh - 1);
+    float dcx = (dw - 1) * 0.5f;
+    float scx = (sw - 1) * 0.5f;
+
+    for (int y = 0; y < dh; y++) {
+        int sy = fast_roundf(y0 + y * cy);
+        float scale = (w0 + y * cw - 1.0f) / (dw - 1);
+        float sx = scx - dcx * scale;
+
+        uint8_t *src_row = IMAGE_COMPUTE_GRAYSCALE_PIXEL_ROW_PTR(src, sy);
+        uint8_t *dst_row = IMAGE_COMPUTE_GRAYSCALE_PIXEL_ROW_PTR(dst, y);
+
+        for (int x = 0; x < dw; x++, sx += scale) {
+            int ix = fast_roundf(sx);
+            dst_row[x] = (ix >= 0 && ix < sw) ? src_row[ix] : 0;
+        }
+    }
+
+    return args[1];
+}
+
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(
+    py_image_custom_stretch_obj, 6, 6, py_image_custom_stretch
+);
+
+static uint32_t *scores = NULL;
+static int32_t *final_ys = NULL;
+static int buffers_width = 0;
+
+static mp_obj_t py_image_custom_lines(size_t n_args, const mp_obj_t *args)
+{
+    image_t *img = py_helper_arg_to_image(args[0], ARG_IMAGE_MUTABLE);
+
+    PY_ASSERT_TRUE_MSG(img->pixfmt == PIXFORMAT_GRAYSCALE,
+                       "Image must be grayscale!");
+
+    int w = img->w;
+    int h = img->h;
+
+    int x0_min = mp_obj_get_int(args[1]);
+    int x0_max = mp_obj_get_int(args[2]);
+    float theta_min = mp_obj_get_float(args[3]) * (M_PI / 180.0f);
+    float theta_max = mp_obj_get_float(args[4]) * (M_PI / 180.0f);
+    int theta_steps = mp_obj_get_int(args[5]);
+    int prev_x0 = mp_obj_get_int(args[6]);
+    float prev_theta = mp_obj_get_float(args[7]) * (M_PI / 180.0f);
+    float strictness = mp_obj_get_float(args[8]);
+    float k_theta = mp_obj_get_float(args[9]);
+
+    PY_ASSERT_TRUE_MSG(theta_steps >= 2,
+                       "theta_steps must be >= 2!");
+
+    x0_min = MAX(0, x0_min);
+    x0_max = MIN(w - 1, x0_max);
+
+    PY_ASSERT_TRUE_MSG(x0_min <= x0_max,
+                       "Invalid x0 range!");
+
+        if (w > buffers_width) {
+        scores = realloc(scores, w * sizeof(uint32_t));
+        final_ys = realloc(final_ys, w * sizeof(int32_t));
+        buffers_width = w;
+    }
+
+    float best_score = 0;
+    int best_x0 = x0_min;
+    float best_theta = theta_min;
+    int32_t best_final_y = h - 1;
+
+    for (int s = 0; s < theta_steps; s++) {
+        float theta = theta_min
+                    + (theta_max - theta_min) * s
+                    / (theta_steps - 1);
+
+        float stride = tanf(theta);
+
+        memset(scores + x0_min, 0,
+               (x0_max - x0_min + 1) * sizeof(uint32_t));
+
+        for (int x0 = x0_min; x0 <= x0_max; x0++) {
+            final_ys[x0] = h - 1;
+        }
+
+        for (int y = h - 1; y >= 0; y--) {
+            int dy = (h - 1) - y;
+            int offset = fast_roundf(stride * dy);
+
+            int x_start = MAX(x0_min, -offset);
+            int x_end = MIN(x0_max, w - 1 - offset);
+
+            if (x_start > x_end) {
+                continue;
+            }
+
+            uint8_t *row =
+                IMAGE_COMPUTE_GRAYSCALE_PIXEL_ROW_PTR(img, y);
+
+            int x0 = x_start;
+
+#if defined(__ARM_FEATURE_MVE) && (__ARM_FEATURE_MVE & 1)
+
+            for (; x0 + 3 <= x_end; x0 += 4) {
+                uint32x4_t pixels =
+                    vldrbq_u32(&row[x0 + offset]);
+
+                uint32x4_t accum =
+                    vldrwq_u32(&scores[x0]);
+
+                accum = vaddq_u32(accum, pixels);
+
+                vstrwq_u32(&scores[x0], accum);
+
+                vstrwq_s32(&final_ys[x0],
+                           vdupq_n_s32(y));
+            }
+
+#endif
+
+            for (; x0 <= x_end; x0++) {
+                scores[x0] += row[x0 + offset];
+                final_ys[x0] = y;
+            }
+        }
+
+        float theta_delta = fabsf(prev_theta - theta);
+
+        for (int x0 = x0_min; x0 <= x0_max; x0++) {
+            float distance = fabsf((float)(prev_x0 - x0)) + k_theta * theta_delta;
+
+            float adjusted_score = (float)scores[x0] / (1.0 + strictness * distance);
+
+            if (adjusted_score > best_score) {
+                best_score = adjusted_score;
+                best_x0 = x0;
+                best_theta = theta;
+                best_final_y = final_ys[x0];
+            }
+        }
+    }
+
+    float best_stride = tanf(best_theta);
+
+    mp_obj_t result[5] = {
+        mp_obj_new_int(best_x0),
+        mp_obj_new_float(best_stride),
+        mp_obj_new_float(atanf(best_stride)),
+        mp_obj_new_int(best_final_y),
+        mp_obj_new_float(best_score)
+    };
+
+    return mp_obj_new_tuple(5, result);
+}
+
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(
+    py_image_custom_lines_obj, 10, 10, py_image_custom_lines);
+
+
 mp_obj_t py_image_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
     enum { ARG_arg, ARG_height, ARG_pixformat, ARG_buffer, ARG_copy_to_fb, ARG_shape, ARG_strides, ARG_scale};
     static const mp_arg_t allowed_args[] = {
@@ -4428,6 +4672,10 @@ mp_obj_t py_image_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw
 static const mp_rom_map_elem_t locals_dict_table[] = {
     /* Basic Methods */
     {MP_ROM_QSTR(MP_QSTR_width),               MP_ROM_PTR(&py_image_width_obj)},
+    {MP_ROM_QSTR(MP_QSTR_custom_width),        MP_ROM_PTR(&py_image_custom_width_obj)},
+    {MP_ROM_QSTR(MP_QSTR_custom_lines_filter), MP_ROM_PTR(&py_image_custom_lines_filter_obj) },
+    {MP_ROM_QSTR(MP_QSTR_custom_stretch),      MP_ROM_PTR(&py_image_custom_stretch_obj) },
+    {MP_ROM_QSTR(MP_QSTR_custom_lines),        MP_ROM_PTR(&py_image_custom_lines_obj) },
     {MP_ROM_QSTR(MP_QSTR_height),              MP_ROM_PTR(&py_image_height_obj)},
     {MP_ROM_QSTR(MP_QSTR_format),              MP_ROM_PTR(&py_image_format_obj)},
     {MP_ROM_QSTR(MP_QSTR_size),                MP_ROM_PTR(&py_image_size_obj)},
